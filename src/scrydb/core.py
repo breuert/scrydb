@@ -1059,15 +1059,12 @@ class Index:
         semantic_extra = dict(semantic)
 
         scores: dict[str, float] = {}
-        for doc_id in set(lexical_ranks) | set(semantic_ranks):
-            score = 0.0
-            if doc_id in lexical_ranks:
-                score += 1.0 / (rrf_k + lexical_ranks[doc_id])
-            if doc_id in semantic_ranks:
-                score += 1.0 / (rrf_k + semantic_ranks[doc_id])
-            scores[doc_id] = score
+        for ranks in (lexical_ranks, semantic_ranks):
+            for doc_id, rank in ranks.items():
+                scores[doc_id] = scores.get(doc_id, 0.0) + 1.0 / (rrf_k + rank)
 
-        ranked_ids = sorted(scores, key=lambda d: scores[d], reverse=True)
+        # Break ties at the cutoff by external document ID.
+        ranked_ids = sorted(scores, key=lambda doc_id: (-scores[doc_id], doc_id))
         return [
             (
                 doc_id,
