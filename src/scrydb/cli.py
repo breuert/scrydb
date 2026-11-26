@@ -71,29 +71,27 @@ def _open_index(db: str, model_name: "str | None") -> Index:
 # Subcommands
 # ===========================================================================
 
+def _index_files(index, args, documents, queries):
+    options = dict(
+        text_field=args.text_field,
+        embedding_field=args.embedding_field,
+        store_int8_embeddings=args.store_int8,
+        store_full_embeddings=args.store_full,
+    )
+    if documents:
+        print(f"scrydb: indexing documents from {documents} -> {args.db}", file=sys.stderr)
+        index.index_documents(documents, id_field=args.doc_id_field or args.id_field, **options)
+    if queries:
+        print(f"scrydb: indexing queries from {queries} -> {args.db}", file=sys.stderr)
+        index.index_queries(queries, id_field=args.query_id_field or args.id_field, **options)
+
+
 def cmd_index(args: argparse.Namespace) -> int:
     if not args.documents and not args.queries:
         print("scrydb index: nothing to do -- pass --documents and/or --queries", file=sys.stderr)
         return 1
     with _open_index(args.db, args.model) as index:
-        if args.documents:
-            print(f"scrydb: indexing documents from {args.documents} -> {args.db}", file=sys.stderr)
-            index.index_documents(
-                args.documents,
-                id_field=args.doc_id_field or args.id_field,
-                text_field=args.text_field,
-                embedding_field=args.embedding_field,
-                store_int8_embeddings=args.store_int8,
-            )
-        if args.queries:
-            print(f"scrydb: indexing queries from {args.queries} -> {args.db}", file=sys.stderr)
-            index.index_queries(
-                args.queries,
-                id_field=args.query_id_field or args.id_field,
-                text_field=args.text_field,
-                embedding_field=args.embedding_field,
-                store_int8_embeddings=args.store_int8,
-            )
+        _index_files(index, args, args.documents, args.queries)
     return 0
 
 
@@ -142,24 +140,7 @@ def cmd_auto(args: argparse.Namespace) -> int:
     queries = args.queries if args.queries and Path(args.queries).is_file() else None
 
     with _open_index(args.db, args.model) as index:
-        if documents:
-            print(f"scrydb: indexing documents from {documents} -> {args.db}", file=sys.stderr)
-            index.index_documents(
-                documents,
-                id_field=args.doc_id_field or args.id_field,
-                text_field=args.text_field,
-                embedding_field=args.embedding_field,
-                store_int8_embeddings=args.store_int8,
-            )
-        if queries:
-            print(f"scrydb: indexing queries from {queries} -> {args.db}", file=sys.stderr)
-            index.index_queries(
-                queries,
-                id_field=args.query_id_field or args.id_field,
-                text_field=args.text_field,
-                embedding_field=args.embedding_field,
-                store_int8_embeddings=args.store_int8,
-            )
+        _index_files(index, args, documents, queries)
 
         if args.query:
             results = index.search(
@@ -219,6 +200,12 @@ def _add_field_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--text-field", default=_env("SCRYDB_TEXT_FIELD", "text"), help="env: SCRYDB_TEXT_FIELD")
     parser.add_argument(
         "--embedding-field", default=_env("SCRYDB_EMBEDDING_FIELD", "emb"), help="env: SCRYDB_EMBEDDING_FIELD"
+    )
+    parser.add_argument(
+        "--store-full", action=argparse.BooleanOptionalAction,
+        default=_env("SCRYDB_STORE_FULL", "true").lower() not in ("0", "false", "no", "off"),
+        help="Store float vectors (default enabled). Use --no-store-full to omit them "
+             "(env: SCRYDB_STORE_FULL).",
     )
     parser.add_argument(
         "--store-int8", action="store_true", default=_env("SCRYDB_STORE_INT8", "") not in ("", "0", "false", "False"),
