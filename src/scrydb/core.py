@@ -701,9 +701,9 @@ class Index:
             records = _index_records(progress, id_field, text_field, embedding_field, table == "queries")
             # Repeated IDs take their last payload, text and vector in this batch.
             while batch := dict(islice(records, batch_size)):
-                self._write_batch(table, batch, precisions)
+                self._write_batch(table, batch, precisions, text_field)
 
-    def _write_batch(self, table, batch, precisions):
+    def _write_batch(self, table, batch, precisions, text_field):
         payloads, texts, embeddings, pending = [], [], [], []
         for item_id, (payload, text, vector) in batch.items():
             payloads.append((item_id, payload))
@@ -717,6 +717,8 @@ class Index:
             self._encode_and_append(pending, embeddings, table == "queries")
         with self.conn:
             id_rowids = self._flush_payloads(table, payloads, texts)
+            if table == "queries":
+                self._store_query_text_field(text_field, batch)
             self._flush_vec_embeddings(table, id_rowids, embeddings, precisions)
 
     def _encode_and_append(self, pending, emb_batch, is_query) -> None:
@@ -847,13 +849,13 @@ class Index:
         ids = self._resolve_query_ids(queries)
         run = Run()
         desc = f"batch_search(mode={mode!r}, rerank={rerank_with!r})"
+        has_field_column = self._has_query_text_field()
         for query_id in tqdm(ids, desc=desc, unit="queries"):
-            query_payload = self.queries.get(query_id) or {}
-            query_text = query_payload.get("text")
+            query_text = self._stored_query_text(query_id, has_field_column)
 
             if mode == "lexical":
                 if query_text is None:
-                    raise ValueError(f"Query {query_id!r} has no stored 'text'; required for mode='lexical'.")
+                    raise ValueError(f"Query {query_id!r} has no stored query text for mode='lexical'.")
                 base_limit = rerank_depth if rerank_with else top_k
                 ranked = self._lexical_rank(query_text, limit=base_limit, b=bm25_b, k1=bm25_k1, raw=raw)
                 if rerank_with:
@@ -872,7 +874,7 @@ class Index:
             elif mode == "hybrid":
                 if query_text is None:
                     raise ValueError(
-                        f"Query {query_id!r} has no stored 'text'; required for mode='hybrid' (lexical stage)."
+                        f"Query {query_id!r} has no stored query text for mode='hybrid' (lexical stage)."
                     )
                 lexical = self._lexical_rank(query_text, limit=candidate_limit, b=bm25_b, k1=bm25_k1)
                 semantic = self._semantic_rank(
@@ -889,6 +891,23 @@ class Index:
 
             run[query_id] = self._materialize(ranked, top_k)
         return run
+
+    def _has_query_text_field(self) -> bool:
+        return any(row[1] == "text_field" for row in self.conn.execute("PRAGMA table_info(queries)"))
+
+    def _store_query_text_field(self, field, ids):
+        if not self._has_query_text_field():
+            if field == "text":
+                return
+            self.conn.execute("ALTER TABLE queries ADD COLUMN text_field TEXT NOT NULL DEFAULT 'text'")
+        self.conn.executemany("UPDATE queries SET text_field=? WHERE id=?", ((field, qid) for qid in ids))
+
+    def _stored_query_text(self, query_id: str, has_field_column: bool):
+        # Old database files have only id and payload. Reading them never needs
+        # a schema write. Custom field names can differ between query rows.
+        column = "text_field" if has_field_column else "'text'"
+        row = self.conn.execute(f"SELECT payload, {column} FROM queries WHERE id=?", (query_id,)).fetchone()
+        return json.loads(row[0]).get(row[1]) if row else None
 
     def _resolve_query_ids(self, queries: "str | list[str] | None") -> list[str]:
         if queries is None:
