@@ -71,37 +71,40 @@ def _open_index(db: str, model_name: "str | None") -> Index:
 # Subcommands
 # ===========================================================================
 
+def _index_files(index, args, documents, queries):
+    options = dict(
+        text_field=args.text_field,
+        embedding_field=args.embedding_field,
+        store_int8_embeddings=args.store_int8,
+        store_full_embeddings=args.store_full,
+    )
+    if documents:
+        print(f"scrydb: indexing documents from {documents} -> {args.db}", file=sys.stderr)
+        index.index_documents(documents, id_field=args.doc_id_field or args.id_field, **options)
+    if queries:
+        print(f"scrydb: indexing queries from {queries} -> {args.db}", file=sys.stderr)
+        index.index_queries(queries, id_field=args.query_id_field or args.id_field, **options)
+
+
 def cmd_index(args: argparse.Namespace) -> int:
     if not args.documents and not args.queries:
         print("scrydb index: nothing to do -- pass --documents and/or --queries", file=sys.stderr)
         return 1
     with _open_index(args.db, args.model) as index:
-        if args.documents:
-            print(f"scrydb: indexing documents from {args.documents} -> {args.db}", file=sys.stderr)
-            index.index_documents(
-                args.documents,
-                id_field=args.doc_id_field or args.id_field,
-                text_field=args.text_field,
-                embedding_field=args.embedding_field,
-                store_int8_embeddings=args.store_int8,
-            )
-        if args.queries:
-            print(f"scrydb: indexing queries from {args.queries} -> {args.db}", file=sys.stderr)
-            index.index_queries(
-                args.queries,
-                id_field=args.query_id_field or args.id_field,
-                text_field=args.text_field,
-                embedding_field=args.embedding_field,
-                store_int8_embeddings=args.store_int8,
-            )
+        _index_files(index, args, args.documents, args.queries)
     return 0
+
+
+def _search_options(args: argparse.Namespace) -> dict:
+    return dict(
+        mode=args.mode, top_k=args.top_k, rerank=args.rerank, precision=args.precision,
+        rerank_depth=args.rerank_depth, candidate_limit=args.candidate_limit, rrf_k=args.rrf_k,
+    )
 
 
 def cmd_search(args: argparse.Namespace) -> int:
     with _open_index(args.db, args.model) as index:
-        results = index.search(
-            args.query, mode=args.mode, top_k=args.top_k, rerank=args.rerank, precision=args.precision
-        )
+        results = index.search(args.query, **_search_options(args))
         _print_results(results)
     return 0
 
@@ -121,9 +124,7 @@ def _run_batch_search(index: Index, args: argparse.Namespace):
         f"(mode={args.mode!r}, precision={args.precision!r}, rerank={args.rerank!r})",
         file=sys.stderr,
     )
-    run = index.batch_search(
-        mode=args.mode, top_k=args.top_k, rerank=args.rerank, precision=args.precision
-    )
+    run = index.batch_search(**_search_options(args))
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     run.write_trec(out, tag=args.tag)
@@ -142,29 +143,10 @@ def cmd_auto(args: argparse.Namespace) -> int:
     queries = args.queries if args.queries and Path(args.queries).is_file() else None
 
     with _open_index(args.db, args.model) as index:
-        if documents:
-            print(f"scrydb: indexing documents from {documents} -> {args.db}", file=sys.stderr)
-            index.index_documents(
-                documents,
-                id_field=args.doc_id_field or args.id_field,
-                text_field=args.text_field,
-                embedding_field=args.embedding_field,
-                store_int8_embeddings=args.store_int8,
-            )
-        if queries:
-            print(f"scrydb: indexing queries from {queries} -> {args.db}", file=sys.stderr)
-            index.index_queries(
-                queries,
-                id_field=args.query_id_field or args.id_field,
-                text_field=args.text_field,
-                embedding_field=args.embedding_field,
-                store_int8_embeddings=args.store_int8,
-            )
+        _index_files(index, args, documents, queries)
 
         if args.query:
-            results = index.search(
-                args.query, mode=args.mode, top_k=args.top_k, rerank=args.rerank, precision=args.precision
-            )
+            results = index.search(args.query, **_search_options(args))
             _print_results(results)
             return 0
 
@@ -221,6 +203,12 @@ def _add_field_args(parser: argparse.ArgumentParser) -> None:
         "--embedding-field", default=_env("SCRYDB_EMBEDDING_FIELD", "emb"), help="env: SCRYDB_EMBEDDING_FIELD"
     )
     parser.add_argument(
+        "--store-full", action=argparse.BooleanOptionalAction,
+        default=_env("SCRYDB_STORE_FULL", "true").lower() not in ("0", "false", "no", "off"),
+        help="Store float vectors (default enabled). Use --no-store-full to omit them "
+             "(env: SCRYDB_STORE_FULL).",
+    )
+    parser.add_argument(
         "--store-int8", action="store_true", default=_env("SCRYDB_STORE_INT8", "") not in ("", "0", "false", "False"),
         help="Also store int8-quantized embeddings, in addition to the always-stored binary "
              "embeddings and (by default) full-precision embeddings (env: SCRYDB_STORE_INT8)",
@@ -228,6 +216,12 @@ def _add_field_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_search_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--rerank-depth", type=int, default=int(_env("SCRYDB_RERANK_DEPTH", "200")),
+                        help="First-stage candidates available for reranking")
+    parser.add_argument("--candidate-limit", type=int, default=int(_env("SCRYDB_CANDIDATE_LIMIT", "50")),
+                        help="Results per branch for hybrid fusion")
+    parser.add_argument("--rrf-k", type=int, default=int(_env("SCRYDB_RRF_K", "60")),
+                        help="Reciprocal-rank fusion smoothing constant")
     parser.add_argument(
         "--mode", choices=["lexical", "semantic", "hybrid"], default=_env("SCRYDB_MODE", "lexical"),
         help="env: SCRYDB_MODE (default: %(default)s)",

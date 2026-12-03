@@ -1,3 +1,5 @@
+import sqlite3
+
 import numpy as np
 import pytest
 
@@ -63,6 +65,18 @@ def test_binary_rerank_with_float_adds_cosine_similarity(index):
     assert top.cosine_similarity == pytest.approx(1.0, abs=1e-4)
 
 
+def test_rerank_depth_can_change_the_top_hit():
+    with Index.open(":memory:") as idx:
+        idx.index_documents([
+            {"id": "sign-match", "text": "one", "emb": [1, 8, 1, 1, 1, 1, 1, 1]},
+            {"id": "cosine-match", "text": "two", "emb": [8, -1, 1, 1, 1, 1, 1, 1]},
+        ])
+        idx.index_queries([{"id": "q", "emb": [8, 1, 1, 1, 1, 1, 1, 1]}])
+        options = dict(mode="semantic", top_k=1, rerank="float")
+        assert idx.batch_search("q", rerank_depth=1, **options)["q"][0].id == "sign-match"
+        assert idx.batch_search("q", rerank_depth=2, **options)["q"][0].id == "cosine-match"
+
+
 def test_legacy_rerank_aliases_match_new_names(index):
     legacy = index.batch_search(mode="lexical", rerank="hamming")
     modern = index.batch_search(mode="lexical", rerank="binary")
@@ -84,6 +98,15 @@ def test_reindexing_a_document_does_not_duplicate_its_embedding(index):
     before = len(index.document_embeddings)
     index.index_documents([{"id": "d0", "text": "cats and dogs number 0 updated", "emb": _vec(0)}])
     assert len(index.document_embeddings) == before
+
+
+def test_failed_replacement_preserves_the_indexed_document(index):
+    original = index.documents["d0"]
+    with pytest.raises(sqlite3.DatabaseError):
+        index.index_documents([{"id": "d0", "text": "replacement", "emb": _vec(0) * 2}])
+
+    assert index.documents["d0"] == original
+    assert index.search("replacement") == []
 
 
 def test_embedding_properties_round_trip(index):
