@@ -53,6 +53,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import warnings
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Iterator
@@ -726,8 +727,10 @@ class Index:
         candidate_limit: int = 50,
         rrf_k: int = 60,
         raw: bool = False,
-        bm25_b: float = 0.6,
-        bm25_k1: float = 0.9,
+        bm25_b: "float | None" = None,
+        bm25_k1: "float | None" = None,
+        *,
+        bm25_text_weight: "float | None" = None,
     ) -> list[SearchResult]:
         """Run one query, return a ranked list of :class:`SearchResult`.
 
@@ -762,14 +765,16 @@ class Index:
             themselves). If ``False`` (default), it is sanitized and its
             terms OR-joined, which is safe for arbitrary natural-language
             input (e.g. a trailing "?" no longer raises a syntax error).
-        bm25_b, bm25_k1:
-            BM25 parameters passed through to FTS5's ``bm25()``, used
-            whenever ``mode`` is ``"lexical"`` or ``"hybrid"``.
+        bm25_text_weight:
+            FTS5 weight for the indexed text column (default 0.9). FTS5 fixes its
+            BM25 constants at k1=1.2 and b=0.75. The old bm25_b and bm25_k1
+            arguments are deprecated. Only bm25_k1 ever weighted indexed text.
         """
+        text_weight = self._bm25_text_weight(bm25_text_weight, bm25_b, bm25_k1)
         rerank_with = self._normalize_rerank(rerank)
         if mode == "lexical":
             base_limit = rerank_depth if rerank_with else top_k
-            ranked = self._lexical_rank(query, limit=base_limit, b=bm25_b, k1=bm25_k1, raw=raw)
+            ranked = self._lexical_rank(query, limit=base_limit, text_weight=text_weight, raw=raw)
             if rerank_with:
                 ranked = self._rerank_vec(ranked, rerank_with, limit=top_k, query_text=query)
         elif mode == "semantic":
@@ -781,7 +786,7 @@ class Index:
                 rerank_depth=rerank_depth,
             )
         elif mode == "hybrid":
-            lexical = self._lexical_rank(query, limit=candidate_limit, b=bm25_b, k1=bm25_k1)
+            lexical = self._lexical_rank(query, limit=candidate_limit, text_weight=text_weight)
             semantic = self._semantic_rank(
                 query_text=query,
                 limit=candidate_limit,
@@ -807,12 +812,14 @@ class Index:
         candidate_limit: int = 50,
         rrf_k: int = 60,
         raw: bool = False,
-        bm25_b: float = 0.6,
-        bm25_k1: float = 0.9,
+        bm25_b: "float | None" = None,
+        bm25_k1: "float | None" = None,
+        *,
+        bm25_text_weight: "float | None" = None,
     ) -> Run:
         """Run many stored queries, return a :class:`Run`.
 
-        Same ``mode``/``precision``/``rerank``/``raw``/``bm25_b``/``bm25_k1``
+        Same ``mode``/``precision``/``rerank``/``raw``/``bm25_text_weight``
         vocabulary as :meth:`search`, but driven by stored query ids
         instead of a literal query string.
 
@@ -828,6 +835,7 @@ class Index:
         text with the attached model, guaranteeing the same vector used
         when the run was originally built.
         """
+        text_weight = self._bm25_text_weight(bm25_text_weight, bm25_b, bm25_k1)
         rerank_with = self._normalize_rerank(rerank)
         precision_n = _normalize_precision(precision)
         ids = self._resolve_query_ids(queries)
@@ -841,7 +849,7 @@ class Index:
                 if query_text is None:
                     raise ValueError(f"Query {query_id!r} has no stored 'text'; required for mode='lexical'.")
                 base_limit = rerank_depth if rerank_with else top_k
-                ranked = self._lexical_rank(query_text, limit=base_limit, b=bm25_b, k1=bm25_k1, raw=raw)
+                ranked = self._lexical_rank(query_text, limit=base_limit, text_weight=text_weight, raw=raw)
                 if rerank_with:
                     ranked = self._rerank_vec(
                         ranked, rerank_with, limit=top_k, query_text=query_text, query_id=query_id
@@ -860,7 +868,7 @@ class Index:
                     raise ValueError(
                         f"Query {query_id!r} has no stored 'text'; required for mode='hybrid' (lexical stage)."
                     )
-                lexical = self._lexical_rank(query_text, limit=candidate_limit, b=bm25_b, k1=bm25_k1)
+                lexical = self._lexical_rank(query_text, limit=candidate_limit, text_weight=text_weight)
                 semantic = self._semantic_rank(
                     query_text=query_text,
                     query_id=query_id,
@@ -917,13 +925,13 @@ class Index:
     def highlight(
         self,
         query: str,
-        column: int = 0,
+        column: int = 1,
         pre: str = "<b>",
         post: str = "</b>",
         limit: int = 20,
     ) -> list[SearchResult]:
-        """Full column text of matching documents with match markup, via
-        SQLite's ``highlight()``."""
+        """Full text with match markup. FTS column 1 contains the document
+        text; column 0 contains its unindexed ID."""
         q = _as_or_query(query)
         if not q:
             return []
@@ -947,17 +955,31 @@ class Index:
     # is what lets `search`, `batch_search`, and the hybrid fusion stage all
     # share the same building blocks instead of three near-duplicate methods.
 
-    def _lexical_rank(self, query: str, limit: int, b: float = 0.6, k1: float = 0.9, raw: bool = False):
+    @staticmethod
+    def _bm25_text_weight(weight, legacy_b, legacy_k1) -> float:
+        if legacy_b is not None or legacy_k1 is not None:
+            warnings.warn(
+                "bm25_b and bm25_k1 are deprecated. FTS5 fixes b and k1. Use "
+                "bm25_text_weight for the indexed text column.",
+                DeprecationWarning, stacklevel=3,
+            )
+        if legacy_k1 is None:
+            return 0.9 if weight is None else float(weight)
+        if weight is not None:
+            raise ValueError("Specify only one of bm25_text_weight and bm25_k1")
+        return float(legacy_k1)
+
+    def _lexical_rank(self, query: str, limit: int, text_weight: float = 0.9, raw: bool = False):
         q = query if raw else _as_or_query(query)
         if not q:
             return []
         cur = self.conn.execute(
             """
-            SELECT id, bm25(documents_fts, ?, ?) AS score
+            SELECT id, bm25(documents_fts, 0.0, ?) AS score
             FROM documents_fts WHERE documents_fts MATCH ?
             ORDER BY score LIMIT ?
             """,
-            (float(b), float(k1), q, limit),
+            (text_weight, q, limit),
         )
         # FTS5's bm25() is lower-is-better; negate so "higher is better"
         # holds for every ranker's score, matching cosine/rrf.
@@ -1037,15 +1059,12 @@ class Index:
         semantic_extra = dict(semantic)
 
         scores: dict[str, float] = {}
-        for doc_id in set(lexical_ranks) | set(semantic_ranks):
-            score = 0.0
-            if doc_id in lexical_ranks:
-                score += 1.0 / (rrf_k + lexical_ranks[doc_id])
-            if doc_id in semantic_ranks:
-                score += 1.0 / (rrf_k + semantic_ranks[doc_id])
-            scores[doc_id] = score
+        for ranks in (lexical_ranks, semantic_ranks):
+            for doc_id, rank in ranks.items():
+                scores[doc_id] = scores.get(doc_id, 0.0) + 1.0 / (rrf_k + rank)
 
-        ranked_ids = sorted(scores, key=lambda d: scores[d], reverse=True)
+        # Break ties at the cutoff by external document ID.
+        ranked_ids = sorted(scores, key=lambda doc_id: (-scores[doc_id], doc_id))
         return [
             (
                 doc_id,
@@ -1061,13 +1080,20 @@ class Index:
         ]
 
     def _materialize(self, ranked, limit: int) -> list[SearchResult]:
-        results = []
-        for doc_id, extra in ranked[:limit]:
-            document = self.documents.get(doc_id)
-            if document is None:
-                continue
-            results.append(SearchResult(id=doc_id, document=document, **extra))
-        return results
+        hits = ranked[:limit]
+        ids = [doc_id for doc_id, _ in hits]
+        payloads = {}
+        # Older SQLite builds allow at most 999 bound variables in a statement.
+        for start in range(0, len(ids), 900):
+            group = ids[start:start + 900]
+            placeholders = ",".join(["?"] * len(group))
+            payloads.update(self.conn.execute(
+                f"SELECT id, payload FROM documents WHERE id IN ({placeholders})", group
+            ))
+        return [
+            SearchResult(id=doc_id, document=json.loads(payloads[doc_id]), **extra)
+            for doc_id, extra in hits if doc_id in payloads
+        ]
 
     # -- sqlite-vec search internals ----------------------------------------
 

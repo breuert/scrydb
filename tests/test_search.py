@@ -38,6 +38,11 @@ def test_lexical_search_finds_matching_terms(index):
     assert all("cats and dogs" in r.document["text"] for r in results)
 
 
+def test_highlight_marks_matches_in_the_document_text(index):
+    hit = index.highlight("planes")[0]
+    assert hit.highlight == hit.document["text"].replace("planes", "<b>planes</b>")
+
+
 def test_lexical_search_empty_query_returns_nothing(index):
     assert index.search("???", mode="lexical") == []
 
