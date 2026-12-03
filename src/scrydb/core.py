@@ -54,6 +54,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Iterable, Mapping
+from itertools import islice
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -293,7 +294,22 @@ class SentenceEmbedding:
         model_name: str = "mixedbread-ai/mxbai-embed-large-v1",
         truncate_dim: "int | None" = 512,
         query_prompt: str = "Represent this query for searching relevant documents: {query}",
+        *,
+        device: "str | None" = None,
+        backend: "str | None" = None,
+        revision: "str | None" = None,
+        model_kwargs: "dict | None" = None,
+        batch_size: "int | None" = None,
+        max_seq_length: "int | None" = None,
     ):
+        if batch_size is not None and batch_size < 1:
+            raise ValueError("Encoder batch_size must be positive")
+        if max_seq_length is not None and max_seq_length < 1:
+            raise ValueError("max_seq_length must be positive")
+        options = dict(device=device, backend=backend, revision=revision, model_kwargs=model_kwargs)
+        self._load_options = {k: v for k, v in options.items() if v is not None}
+        self._encode_options = {} if batch_size is None else {"batch_size": batch_size}
+        self._max_seq_length = max_seq_length
         self._model_name = model_name
         self._truncate_dim = truncate_dim
         self._query_prompt = query_prompt
@@ -304,15 +320,18 @@ class SentenceEmbedding:
         if self._model is None:
             from sentence_transformers import SentenceTransformer
 
-            self._model = SentenceTransformer(self._model_name, truncate_dim=self._truncate_dim)
+            model = SentenceTransformer(self._model_name, truncate_dim=self._truncate_dim, **self._load_options)
+            if self._max_seq_length is not None:
+                model.max_seq_length = self._max_seq_length
+            self._model = model
         return self._model
 
     def encode_documents(self, texts: list[str]) -> np.ndarray:
-        return np.asarray(self.model.encode(list(texts)), dtype=np.float32)
+        return np.asarray(self.model.encode(list(texts), **self._encode_options), dtype=np.float32)
 
     def encode_queries(self, texts: list[str]) -> np.ndarray:
         prompted = [self._query_prompt.format(query=t) for t in texts]
-        return np.asarray(self.model.encode(prompted), dtype=np.float32)
+        return np.asarray(self.model.encode(prompted, **self._encode_options), dtype=np.float32)
 
 
 # ===========================================================================
@@ -418,17 +437,20 @@ def _rows_from(source: "str | Path | Iterable[dict]") -> Iterator[dict]:
     *source* may be a path to a UTF-8 JSONL file, or any iterable of
     dict-like rows — a list of dicts, a generator, a HuggingFace
     ``Dataset``/streaming dataset (both iterate as dict rows already), a
-    pandas ``DataFrame.to_dict("records")``, and so on. The format is
+    pandas DataFrame (its columns supply the field names), and so on. The format is
     inferred from the object itself rather than from which method was
     called.
     """
     if isinstance(source, (str, Path)):
-        path = Path(source)
-        with path.open("r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    yield json.loads(line)
+        with Path(source).open(encoding="utf-8") as lines:
+            yield from (json.loads(line) for line in lines if line.strip())
+        return
+    if hasattr(source, "columns") and callable(getattr(source, "itertuples", None)):
+        columns = list(source.columns)
+        if len(set(columns)) != len(columns):
+            raise ValueError("DataFrame input must have unique column names")
+        for values in source.itertuples(index=False, name=None):
+            yield dict(zip(columns, values))
         return
     if isinstance(source, Iterable):
         yield from source
@@ -437,6 +459,21 @@ def _rows_from(source: "str | Path | Iterable[dict]") -> Iterator[dict]:
         f"Unsupported source: {source!r}. Pass a path to a JSONL file or an "
         "iterable of dict-like rows."
     )
+
+
+def _index_records(rows, id_field, text_field, embedding_field, is_query):
+    for row in rows:
+        if id_field not in row:
+            raise KeyError(f"Missing id field: {id_field!r}")
+        if not is_query and text_field not in row:
+            raise KeyError(f"Missing text field: {text_field!r}")
+        text = row.get(text_field)
+        if text is not None or not is_query:
+            text = str(text)
+        payload = dict(row)
+        vector = payload.pop(embedding_field, None)
+        yield str(row[id_field]), (json.dumps(payload, ensure_ascii=False), text, vector)
+
 
 # ===========================================================================
 # Index
@@ -587,7 +624,9 @@ class Index:
         that row. Binary-quantized embeddings are always stored whenever a
         vector is available; *store_full_embeddings*/*store_int8_embeddings*
         additionally store full-precision/int8-quantized copies (all
-        quantization happens inside SQLite via ``sqlite-vec``).
+        quantization happens inside SQLite via ``sqlite-vec``). An upsert
+        replaces the entire record. Old vector precisions omitted from the
+        replacement are removed. Each batch commits atomically.
         """
         self._index_rows(
             _rows_from(source),
@@ -599,7 +638,6 @@ class Index:
             limit=limit,
             store_full_embeddings=store_full_embeddings,
             store_int8_embeddings=store_int8_embeddings,
-            is_query=False,
         )
 
     def index_queries(
@@ -631,7 +669,6 @@ class Index:
             limit=limit,
             store_full_embeddings=store_full_embeddings,
             store_int8_embeddings=store_int8_embeddings,
-            is_query=True,
         )
 
     def _index_rows(
@@ -646,7 +683,6 @@ class Index:
         limit: "int | None",
         store_full_embeddings: bool,
         store_int8_embeddings: bool,
-        is_query: bool,
     ) -> None:
         precisions = ["binary"]
         if store_int8_embeddings:
@@ -654,63 +690,40 @@ class Index:
         if store_full_embeddings:
             precisions.append("float")
 
-        payload_batch: list = []
-        text_batch: list = []  # (id, text) for FTS (documents only)
-        emb_batch: list = []  # (id, float32 ndarray)
-        pending_encode: list = []  # (id, text) rows needing the attached model
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
+        if limit is not None:
+            rows = islice(rows, max(0, limit))
 
-        desc = "Indexing queries" if is_query else "Indexing documents"
-        pbar = tqdm(desc=desc, unit="rows", unit_scale=True, total=limit)
+        progress = tqdm(rows, desc=f"Indexing {table}", unit="rows", unit_scale=True, total=limit)
+        with progress:
+            records = _index_records(progress, id_field, text_field, embedding_field, table == "queries")
+            # Repeated IDs take their last payload, text and vector in this batch.
+            while batch := dict(islice(records, batch_size)):
+                self._write_batch(table, batch, precisions)
 
-        def flush():
-            id_rowids = self._flush_payloads(table, payload_batch, None if is_query else text_batch)
-            self._flush_vec_embeddings(table, id_rowids, emb_batch, precisions)
-            payload_batch.clear()
-            text_batch.clear()
-            emb_batch.clear()
-
-        n = 0
-        for row in rows:
-            if limit is not None and n >= limit:
-                break
-            if id_field not in row:
-                raise KeyError(f"Missing id field: {id_field!r}")
-
-            item_id = str(row[id_field])
-            payload = {k: v for k, v in row.items() if k != embedding_field}
-            payload_batch.append((item_id, json.dumps(payload, ensure_ascii=False)))
-
-            text = row.get(text_field)
-            if not is_query:
-                if text_field not in row:
-                    raise KeyError(f"Missing text field: {text_field!r}")
-                text_batch.append((item_id, str(text)))
-
-            emb = row.get(embedding_field)
-            if emb is not None:
-                emb_batch.append((item_id, np.asarray(emb, dtype=np.float32)))
+    def _write_batch(self, table, batch, precisions):
+        payloads, texts, embeddings, pending = [], [], [], []
+        for item_id, (payload, text, vector) in batch.items():
+            payloads.append((item_id, payload))
+            if table == "documents":
+                texts.append((item_id, text))
+            if vector is not None:
+                embeddings.append((item_id, np.asarray(vector, dtype=np.float32)))
             elif self._model is not None and text is not None:
-                pending_encode.append((item_id, str(text)))
-
-            n += 1
-            if len(payload_batch) >= batch_size:
-                if pending_encode:
-                    self._encode_and_append(pending_encode, emb_batch, is_query)
-                    pending_encode.clear()
-                flush()
-            pbar.update(1)
-
-        if pending_encode:
-            self._encode_and_append(pending_encode, emb_batch, is_query)
-        if payload_batch or emb_batch:
-            flush()
-        pbar.close()
+                pending.append((item_id, text))
+        if pending:
+            self._encode_and_append(pending, embeddings, table == "queries")
+        with self.conn:
+            id_rowids = self._flush_payloads(table, payloads, texts)
+            self._flush_vec_embeddings(table, id_rowids, embeddings, precisions)
 
     def _encode_and_append(self, pending, emb_batch, is_query) -> None:
-        ids = [item_id for item_id, _ in pending]
         texts = [text for _, text in pending]
         vectors = self._model.encode_queries(texts) if is_query else self._model.encode_documents(texts)
-        for item_id, vec in zip(ids, vectors):
+        if len(vectors) != len(pending):
+            raise ValueError("Encoder returned a different number of vectors than input texts")
+        for (item_id, _), vec in zip(pending, vectors):
             emb_batch.append((item_id, np.asarray(vec, dtype=np.float32)))
 
     # -- interactive search --------------------------------------------------
@@ -1230,7 +1243,6 @@ class Index:
             return
         coldef = _COLUMN_DEF[precision](dim)
         self.conn.execute(f"CREATE VIRTUAL TABLE {table} USING vec0({coldef})")
-        self.conn.commit()
 
     def _load_vec_extension(self, ext_path: str) -> None:
         if ext_path == "auto":
@@ -1269,20 +1281,17 @@ class Index:
         rowid}`` map for the whole batch, used to key the embedding
         inserts. *text_batch*, if given, is (re)written into
         ``documents_fts`` (documents only)."""
-        if not payload_batch:
-            return {}
-        with self.conn:
-            self.conn.executemany(
-                f"INSERT INTO {table} (id, payload) VALUES (?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
-                payload_batch,
-            )
-            if text_batch:
-                # FTS5 has no INSERT OR REPLACE, so delete first.
-                ids = [row[0] for row in text_batch]
-                placeholders = ",".join("?" for _ in ids)
-                self.conn.execute(f"DELETE FROM documents_fts WHERE id IN ({placeholders})", ids)
-                self.conn.executemany("INSERT INTO documents_fts (id, text) VALUES (?, ?)", text_batch)
+        self.conn.executemany(
+            f"INSERT INTO {table} (id, payload) VALUES (?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
+            payload_batch,
+        )
+        if text_batch:
+            # FTS5 has no INSERT OR REPLACE, so delete first.
+            ids = [row[0] for row in text_batch]
+            placeholders = ",".join("?" for _ in ids)
+            self.conn.execute(f"DELETE FROM documents_fts WHERE id IN ({placeholders})", ids)
+            self.conn.executemany("INSERT INTO documents_fts (id, text) VALUES (?, ?)", text_batch)
         return self._rowids_for_ids(table, [row[0] for row in payload_batch])
 
     def _flush_vec_embeddings(
@@ -1293,24 +1302,23 @@ class Index:
         Existing rows for the same rowid are cleared first (``vec0`` has
         no ``INSERT OR REPLACE``), mirroring :meth:`_flush_payloads`'s FTS5
         handling."""
-        if not emb_batch:
-            return
-        dim = len(emb_batch[0][1])
-        for precision in precisions:
+        rows = []
+        for item_id, vector in emb_batch:
+            if vector.ndim != 1:
+                raise ValueError(f"Expected a one-dimensional embedding for {item_id!r}")
+            rows.append((id_rowids[item_id], vector.tobytes()))
+        rowids = list(id_rowids.values())
+        placeholders = ",".join("?" for _ in rowids)
+        for precision in _PRECISIONS:
             vec_table = f"vec_{table}_{precision}"
-            self._ensure_vec_table(vec_table, precision, dim)
-            rows = [
-                (id_rowids[item_id], sqlite3.Binary(vec.astype(np.float32).tobytes()))
-                for item_id, vec in emb_batch
-                if item_id in id_rowids
-            ]
-            if not rows:
+            insert_rows = bool(rows) and precision in precisions
+            if insert_rows:
+                self._ensure_vec_table(vec_table, precision, len(emb_batch[0][1]))
+            elif not self._table_exists(vec_table):
                 continue
-            rowids = [row[0] for row in rows]
-            placeholders = ",".join("?" for _ in rowids)
-            expr = _QUANTIZE_EXPR[precision]
-            with self.conn:
-                self.conn.execute(f"DELETE FROM {vec_table} WHERE rowid IN ({placeholders})", rowids)
+            self.conn.execute(f"DELETE FROM {vec_table} WHERE rowid IN ({placeholders})", rowids)
+            if insert_rows:
+                expr = _QUANTIZE_EXPR[precision]
                 self.conn.executemany(f"INSERT INTO {vec_table} (rowid, embedding) VALUES (?, {expr})", rows)
 
     def close(self) -> None:

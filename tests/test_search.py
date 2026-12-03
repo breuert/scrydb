@@ -1,3 +1,5 @@
+import sqlite3
+
 import numpy as np
 import pytest
 
@@ -84,6 +86,15 @@ def test_reindexing_a_document_does_not_duplicate_its_embedding(index):
     before = len(index.document_embeddings)
     index.index_documents([{"id": "d0", "text": "cats and dogs number 0 updated", "emb": _vec(0)}])
     assert len(index.document_embeddings) == before
+
+
+def test_failed_replacement_preserves_the_indexed_document(index):
+    original = index.documents["d0"]
+    with pytest.raises(sqlite3.DatabaseError):
+        index.index_documents([{"id": "d0", "text": "replacement", "emb": _vec(0) * 2}])
+
+    assert index.documents["d0"] == original
+    assert index.search("replacement") == []
 
 
 def test_embedding_properties_round_trip(index):

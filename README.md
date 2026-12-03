@@ -188,6 +188,11 @@ Notes:
 - **Plain Python access**: `docker run --rm -it -v "$PWD/data":/data --entrypoint python3 scrydb`
   drops into an interpreter with `scrydb` importable.
 
+For embedded inputs, the CLI stores binary and float vectors by default.
+Pass `--no-store-full` to `index` or `auto` to omit the float copy for
+documents and stored queries. Add `--store-int8` to keep an int8 copy as
+well. A float rerank requires stored float document vectors.
+
 ## How extension discovery works at runtime
 
 `Index.open()`/`Index()` default to `vec_ext_path="auto"`, which loads
@@ -219,6 +224,19 @@ uv run pytest
 `uv run` picks up `.venv` automatically, so there's no `source .venv/bin/activate`
 step — any command after it (`uv run pytest`, `uv run python -m scrydb.cli --help`,
 `uv run python your_script.py`) runs inside the project's venv.
+
+## Configuring local embedding inference
+
+`SentenceEmbedding` accepts keyword-only `device`, `backend`, `revision` and
+`model_kwargs` for the installed Sentence Transformers runtime. Its
+`batch_size` controls how many texts the encoder processes together,
+independently of the SQLite write batch. `max_seq_length` limits input
+tokens. `truncate_dim` controls the size of the output vector.
+
+For example, `SentenceEmbedding(device="cuda", batch_size=32)` reuses one
+lazily loaded model for both documents and queries. Reduced precision and
+alternate backends require support from the chosen model and runtime.
+Changing input length or model numerics can change retrieval results.
 
 ## Optional extras
 
